@@ -142,10 +142,6 @@ export default class QueueManager {
             return ""
         }
 
-        if (waiting_player.deck_id.startsWith('random') && waiting_player.deck_id.includes('#')) {
-            return waiting_player.deck_id.split('#')[1] || waiting_player.deck_id
-        }
-
         return waiting_player.deck_id
     }
 
