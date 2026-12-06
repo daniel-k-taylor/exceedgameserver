@@ -85,6 +85,9 @@ class GameRoom {
   }
 
   join(player) {
+    if (this.is_player(player)) {
+      return false
+    }
     if (this.players.length < 2 && !this.gameStarted) {
       this.players.push(player)
       player.set_room(this)
@@ -303,7 +306,7 @@ class GameRoom {
   }
 
   player_reconnect(player) {
-    if (!this.is_player(player) || !this.gameStarted) {
+    if (!this.is_player(player) || !this.gameStarted || this.is_game_over) {
       return false
     }
 
@@ -323,6 +326,22 @@ class GameRoom {
   expire_held_seat(player) {
     if (!this.is_player(player)) {
       return false
+    }
+
+    // Record the surviving seat as the winner before game_over() writes match
+    // data; otherwise the forfeit is permanently stored as "Not Reported".
+    if (this.gameStarted && !this.is_game_over && this.players.length === 2
+        && Object.keys(this.reported_match_result).length === 0) {
+      const expired_index = this.players.indexOf(player)
+      if (expired_index === 0 || expired_index === 1) {
+        this.reported_match_result = {
+          winning_player: expired_index === 0 ? 2 : 1,
+          p1life: 0,
+          p2life: 0,
+          p1clock: 0,
+          p2clock: 0,
+        }
+      }
     }
 
     this.players = this.players.filter(p => p !== player)
