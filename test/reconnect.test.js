@@ -422,3 +422,100 @@ test('leaving the queue clears the waiting room and the queue id', () => {
   assert.equal(room_manager.findRoom(waiting_room_name), undefined)
   assert.equal(player.queue_id, null)
 })
+
+test('a player cannot join the same room twice to match against themselves', () => {
+  const room_manager = new RoomManager(GRACE_MS)
+  const room = room_manager.addRoom("test", "custom_solo", database, 900, false, 30)
+  const player = make_player("Alice", "ryu")
+
+  assert.equal(room.join(player), true)
+  assert.equal(room.join(player), false)
+  assert.equal(room.players.length, 1)
+  assert.equal(room.gameStarted, false)
+})
+
+test('re-joining the same queue does not match a player against themselves', () => {
+  const { queue_manager } = make_queue_manager()
+  const player = make_player("Alice", "ryu")
+
+  assert.equal(queue_manager.addPlayer("all", player, "test"), true)
+  const waiting_room = queue_manager.getQueueById("all").waiting_room
+  assert.ok(waiting_room)
+
+  assert.equal(queue_manager.addPlayer("all", player, "test"), true)
+  assert.equal(queue_manager.getQueueById("all").waiting_room, waiting_room,
+    'waiting room stays intact in the queue')
+  assert.equal(waiting_room.players.length, 1)
+  assert.equal(waiting_room.gameStarted, false)
+  assert.equal(player.queue_id, "all")
+})
+
+test('joining a different queue leaves the previous waiting queue first', () => {
+  const { queue_manager, room_manager } = make_queue_manager()
+  const player = make_player("Alice", "nanase")
+
+  assert.equal(queue_manager.addPlayer("all", player, "test"), true)
+  const first_room_name = queue_manager.getQueueById("all").waiting_room.name
+
+  assert.equal(queue_manager.addPlayer("s1", player, "test"), true)
+  assert.equal(queue_manager.getQueueById("all").waiting_room, null)
+  assert.equal(room_manager.findRoom(first_room_name), undefined)
+  assert.equal(queue_manager.getQueueById("s1").waiting_room.players.length, 1)
+  assert.equal(player.queue_id, "s1")
+})
+
+test('queue config changes clear waiting player queue_id and notify them', () => {
+  const { queue_manager } = make_queue_manager()
+  const player = make_player("Alice", "ryu")
+  queue_manager.addPlayer("all", player, "test")
+  const socket = player.ws
+  socket.sent.length = 0
+
+  const replaced_config = {
+    decks: server_config.decks,
+    queue_config: [{
+      id: "new_queue",
+      name: "New Queue",
+      season_restriction: { min: 1, max: 9 },
+      custom_allowed: true,
+      banned: [],
+      starting_timer: 900,
+      enforce_timer: false,
+      minimum_time_per_choice: 30,
+    }],
+  }
+  queue_manager.updateServerConfig(replaced_config)
+
+  assert.equal(player.queue_id, null, 'stale queue_id must be cleared when queues are rebuilt')
+  assert.equal(player.room, null)
+  assert.ok(socket.sent.some(m => m.type === 'room_join_failed' && m.reason === 'queue_updated'))
+})
+
+test('grace-expiry forfeit records the surviving player as winner', () => {
+  const room_manager = new RoomManager(GRACE_MS)
+  const { room, player_one, player_two } = make_started_room(room_manager)
+
+  player_one.connected = false
+  player_one.last_disconnect_at = new Date(Date.now() - GRACE_MS - 1000)
+  room.expire_held_seat(player_one)
+
+  assert.equal(room.is_game_over, true)
+  assert.equal(room.reported_match_result.winning_player, 2,
+    'player 2 should win when player 1 forfeits by reconnect timeout')
+  assert.equal(player_two.room, room)
+})
+
+test('joining a queue detaches a finished room and refuses an active game', () => {
+  const { queue_manager, room_manager } = make_queue_manager()
+  const { room, player_one } = make_started_room(room_manager)
+
+  // Cannot join a queue while seated in a live match.
+  assert.equal(queue_manager.addPlayer("all", player_one, "test"), false)
+  assert.equal(player_one.room, room)
+
+  // Once the match is over, joining a queue detaches the old finished room.
+  room.game_over()
+  assert.equal(queue_manager.addPlayer("all", player_one, "test"), true)
+  assert.equal(room.is_player(player_one), false, 'player must not remain in the finished room')
+  assert.equal(player_one.queue_id, "all")
+})

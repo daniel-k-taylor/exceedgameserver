@@ -59,6 +59,13 @@ export default class QueueManager {
         // Queues are different, delete the old queues.
         for (const queue of this.queues) {
             if (queue.waiting_room) {
+                for (const waiting_player of [...queue.waiting_room.players]) {
+                    waiting_player.queue_id = null
+                    waiting_player.send({
+                        type: 'room_join_failed',
+                        reason: 'queue_updated',
+                    })
+                }
                 this.room_manager.deleteRoom(queue.waiting_room.name)
             }
         }
@@ -191,6 +198,29 @@ export default class QueueManager {
             return false
         }
 
+        // A player who is already waiting in this queue (e.g. after a session
+        // restore while their previous socket was still open) must never be
+        // matched against themselves.
+        if (queue.waiting_room && queue.waiting_room.is_player(player)) {
+            player.queue_id = queue_id
+            player.send({ type: 'room_waiting_for_opponent' })
+            return true
+        }
+
+        // Never allow a player currently seated in an active game to join a
+        // matchmaking queue without leaving their match first.
+        if (player.room && player.room.is_player(player) && player.room.gameStarted && !player.room.is_game_over) {
+            return false
+        }
+
+        // Leave any prior queue or non-live room (unstarted, finished, or
+        // observed) before joining a new queue so the player cannot hold two
+        // room memberships at once.
+        this.leaveRoom(player)
+        if (player.room) {
+            this.room_manager.leaveRoom(player, false)
+        }
+
         var success = false
         player.queue_id = queue_id
         if (queue.waiting_room) {
@@ -213,8 +243,10 @@ export default class QueueManager {
             } else {
                 // Join the room successfully.
                 success = queue.waiting_room.join(player)
-                // QueueManager is no longer managing this room.
-                queue.waiting_room = null
+                if (success) {
+                    // QueueManager is no longer managing this room.
+                    queue.waiting_room = null
+                }
             }
         } else {
             // No room exists, create a new one for this match.

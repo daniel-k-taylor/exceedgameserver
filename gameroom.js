@@ -85,6 +85,9 @@ class GameRoom {
   }
 
   join(player) {
+    if (this.is_player(player)) {
+      return false
+    }
     if (this.players.length < 2 && !this.gameStarted) {
       this.players.push(player)
       player.set_room(this)
@@ -303,7 +306,7 @@ class GameRoom {
   }
 
   player_reconnect(player) {
-    if (!this.is_player(player) || !this.gameStarted) {
+    if (!this.is_player(player) || !this.gameStarted || this.is_game_over) {
       return false
     }
 
@@ -320,10 +323,30 @@ class GameRoom {
 
   // The grace period ran out. Fall back to the pre-reconnect behaviour so
   // clients see exactly the disconnect they have always seen.
+  record_forfeit_winner(forfeiting_player) {
+    if (this.gameStarted && !this.is_game_over && this.players.length === 2
+        && Object.keys(this.reported_match_result).length === 0) {
+      const forfeit_index = this.players.indexOf(forfeiting_player)
+      if (forfeit_index === 0 || forfeit_index === 1) {
+        this.reported_match_result = {
+          winning_player: forfeit_index === 0 ? 2 : 1,
+          p1life: 0,
+          p2life: 0,
+          p1clock: 0,
+          p2clock: 0,
+        }
+      }
+    }
+  }
+
   expire_held_seat(player) {
     if (!this.is_player(player)) {
       return false
     }
+
+    // Record the surviving seat as the winner before game_over() writes match
+    // data; otherwise the forfeit is permanently stored as "Not Reported".
+    this.record_forfeit_winner(player)
 
     this.players = this.players.filter(p => p !== player)
     this.broadcast({
@@ -379,6 +402,7 @@ class GameRoom {
       if (disconnect) {
         this.disconnects += 1
       }
+      this.record_forfeit_winner(player)
       this.players = this.players.filter(p => p !== player)
       const message = {
         type: disconnect ? 'player_disconnect' : 'player_quit',

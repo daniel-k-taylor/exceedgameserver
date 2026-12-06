@@ -127,6 +127,7 @@ test('restoring a live session replaces the older still-connected socket', async
   const dup_hello = await duplicate.wait_for('server_hello')
   assert.notEqual(dup_hello.player_id, hello.player_id)
 
+  const alice_close = once(alice.ws, 'close')
   duplicate.send({
     type: 'restore_session',
     context: { previous_session_token: hello.session_token },
@@ -136,8 +137,9 @@ test('restoring a live session replaces the older still-connected socket', async
   assert.equal(restored.player_id, hello.player_id)
   assert.equal(restored.removed_temporary_player_id, dup_hello.player_id)
 
-  // The original socket is force-closed by the takeover.
-  await once(alice.ws, 'close')
+  // The original socket is force-closed by the takeover with close code 4001.
+  const [close_code] = await alice_close
+  assert.equal(close_code, 4001)
   assert.equal(alice.ws.readyState, WebSocket.CLOSED)
 })
 
@@ -207,4 +209,66 @@ test('a seat left unclaimed past the grace period ends the opponent game', async
   const terminal = await bob.wait_for('player_disconnect', 15000)
   assert.equal(terminal.reason, 'reconnect_timeout')
   assert.equal(terminal.player_id, alice_hello.player_id)
+})
+
+test('restore rejects version mismatch without dropping seat, and abandon_match leaves cleanly', async (t) => {
+  const server = await start_server()
+  const clients = []
+  t.after(async () => {
+    for (const client of clients) {
+      try {
+        client.ws.terminate()
+      } catch {}
+    }
+    server.kill()
+    await once(server, 'exit')
+  })
+
+  const alice = await TestClient.connect()
+  clients.push(alice)
+  const alice_hello = await alice.wait_for('server_hello')
+  alice.send(join_room_payload('Alice'))
+  await alice.wait_for('room_waiting_for_opponent')
+
+  const bob = await TestClient.connect()
+  clients.push(bob)
+  await bob.wait_for('server_hello')
+  bob.send(join_room_payload('Bob'))
+  await alice.wait_for('game_start')
+  await bob.wait_for('game_start')
+
+  // Disconnect Alice, then try restoring with an incompatible client version.
+  alice.ws.terminate()
+  await bob.wait_for('player_disconnect_pending')
+
+  const wrong_ver = await TestClient.connect()
+  clients.push(wrong_ver)
+  await wrong_ver.wait_for('server_hello')
+  wrong_ver.send({
+    type: 'restore_session',
+    version: 'dev_different',
+    context: {
+      previous_session_token: alice_hello.session_token,
+    },
+  })
+  const mismatch = await wrong_ver.wait_for('session_restore_failed')
+  assert.equal(mismatch.reason, 'version_mismatch')
+
+  // Seat is still held; now abandon the match on restore.
+  const abandoner = await TestClient.connect()
+  clients.push(abandoner)
+  await abandoner.wait_for('server_hello')
+  abandoner.send({
+    type: 'restore_session',
+    version: 'dev_test',
+    context: {
+      previous_session_token: alice_hello.session_token,
+      abandon_match: true,
+    },
+  })
+  const restored = await abandoner.wait_for('session_restored')
+  assert.equal(restored.in_game, false)
+  assert.equal(restored.room_id, null)
+  const quit_notice = await bob.wait_for('player_quit')
+  assert.equal(quit_notice.player_id, alice_hello.player_id)
 })

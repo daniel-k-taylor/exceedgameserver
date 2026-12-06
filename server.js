@@ -67,6 +67,10 @@ const SessionGraceMs = Math.max(
 )
 const KeepaliveIntervalMs = parseInt(process.env.KEEPALIVE_INTERVAL_MS) || 15 * 1000
 const SweepIntervalMs = 5 * 1000
+// Application-defined WebSocket close code sent when another connection takes
+// over this session, so clients can treat it as terminal even if the preceding
+// JSON session_replaced frame was not read before close.
+const SESSION_REPLACED_CLOSE_CODE = 4001
 
 // websocket -> the player it is currently bound to.
 const active_connections = new Map()
@@ -109,6 +113,7 @@ setInterval(async () => {
   console.log("Updating server config")
   const server_config = await get_server_config()
   queue_manager.updateServerConfig(server_config)
+  broadcast_players_update()
 
   customs_db = await update_customs_db(customs_db)
   await checkAndDownloadUpdatedGameZip(gamePath)
@@ -296,6 +301,27 @@ function restore_session(ws, json_data) {
     return true
   }
 
+  const client_version = typeof json_data.version === 'string' && json_data.version.length > 0
+    ? json_data.version
+    : (current_player.version !== "?" ? current_player.version : null)
+  const abandon_match = Boolean(context.abandon_match)
+
+  // Refuse to restore a live or waiting player seat into an incompatible client
+  // version without tearing down the held seat or replacing an existing socket.
+  if (!abandon_match
+      && old_player.room
+      && !old_player.room.is_game_over
+      && old_player.room.is_player(old_player)
+      && client_version
+      && old_player.room.version
+      && client_version !== old_player.room.version) {
+    send_restore_failed(ws, 'version_mismatch', {
+      room_version: old_player.room.version,
+      client_version,
+    })
+    return true
+  }
+
   console.log(`[restore_session] attempt: temporary_player=${current_player.id} target_session=${old_player.session_id} target_player=${old_player.id}/${old_player.name}`)
 
   // The token holder owns the session, so an older connection still holding it
@@ -309,14 +335,14 @@ function restore_session(ws, json_data) {
     // the two clients bounce each other forever.
     send_message(replaced_ws, build_session_replaced_message(old_player))
     try {
-      replaced_ws.close()
+      replaced_ws.close(SESSION_REPLACED_CLOSE_CODE, 'opened_elsewhere')
     } catch (error) {
       console.log("Failed to close replaced websocket during restore:", error)
     }
   }
 
-  if (current_player.version !== "?") {
-    old_player.version = current_player.version
+  if (client_version) {
+    old_player.version = client_version
   }
 
   // Drop the throwaway identity this websocket was given on connect. Detaching
@@ -326,13 +352,33 @@ function restore_session(ws, json_data) {
   detach_player_connection(current_player)
   unregister_player(current_player)
 
+  // If the client explicitly abandoned its match while offline, or if the old
+  // room is already finished or only being observed (which the client does not
+  // resume into), detach that membership now so the player cannot end up in
+  // two rooms at once or receive stale spectator traffic in the lobby.
+  if (abandon_match) {
+    remove_player_from_all_state(old_player)
+  } else if (old_player.room && (old_player.room.is_game_over || old_player.room.is_observer(old_player))) {
+    queue_manager.leaveRoom(old_player)
+    room_manager.leaveRoom(old_player, false)
+  }
+  if (!old_player.room && old_player.queue_id) {
+    old_player.queue_id = null
+  }
+
+  // Ensure name uniqueness on reattachment in case another player claimed the
+  // name while disconnected.
+  if (already_has_player_with_name(old_player, old_player.name)) {
+    old_player.name = "Anon_" + get_next_id()
+  }
+
   attach_connection_to_player(ws, old_player)
   set_player_timeout(old_player)
 
   const snapshot = build_player_state_snapshot(old_player, get_public_room_name, ReconnectGraceMs)
   send_message(ws, build_session_restored_message(old_player, current_player, snapshot))
 
-  if (old_player.room && old_player.room.gameStarted) {
+  if (old_player.room && old_player.room.gameStarted && !old_player.room.is_game_over) {
     old_player.room.player_reconnect(old_player)
   }
 
@@ -445,18 +491,35 @@ function join_custom_room(ws, join_room_json) {
     player.set_deck_id(deck_id, custom_deck_definition)
 
     const existing_room = room_manager.findRoom(room_name)
-    if (existing_room) {
-      // The room the player wants to join already exists.
-      if (existing_room.version != player_join_version) {
-        send_join_version_error(ws)
-        return true
-      }
-      success = existing_room.join(player)
-    } else {
-      // The room doesn't exist, so start a new custom game room.
-      const new_room = room_manager.addRoom(player_join_version, room_name, database, starting_timer, enforce_timer, minimum_time_per_choice)
-      new_room.join(player)
+    if (existing_room && existing_room.is_player(player) && !existing_room.gameStarted) {
+      player.send({ type: 'room_waiting_for_opponent' })
       success = true
+    } else if (player.room && player.room.is_player(player) && player.room.gameStarted && !player.room.is_game_over) {
+      const message = {
+        type: 'room_join_failed',
+        reason: 'already_in_game'
+      }
+      ws.send(JSON.stringify(message))
+      return true
+    } else {
+      queue_manager.leaveRoom(player)
+      if (player.room) {
+        room_manager.leaveRoom(player, false)
+      }
+      const target_room = room_manager.findRoom(room_name)
+      if (target_room) {
+        // The room the player wants to join already exists.
+        if (target_room.version != player_join_version) {
+          send_join_version_error(ws)
+          return true
+        }
+        success = target_room.join(player)
+      } else {
+        // The room doesn't exist, so start a new custom game room.
+        const new_room = room_manager.addRoom(player_join_version, room_name, database, starting_timer, enforce_timer, minimum_time_per_choice)
+        new_room.join(player)
+        success = true
+      }
     }
   }
 
@@ -522,6 +585,29 @@ function observe_room(ws, json_data) {
     if (room.version != player_join_version) {
       // Player/Room version mismatch.
       send_join_version_error(ws)
+      return true
+    }
+    if (player.room && player.room.is_player(player) && player.room.gameStarted && !player.room.is_game_over) {
+      const message = {
+        type: 'room_join_failed',
+        reason: 'already_in_game'
+      }
+      ws.send(JSON.stringify(message))
+      return true
+    }
+    queue_manager.leaveRoom(player)
+    if (player.room) {
+      room_manager.leaveRoom(player, false)
+    }
+    // Re-resolve the room after leaving the previous one: if the player was
+    // the last occupant of that same room, leaving it may have deleted it.
+    room = room_manager.findRoom(room_id)
+    if (!room) {
+      const message = {
+        type: 'room_join_failed',
+        reason: 'room_not_found'
+      }
+      ws.send(JSON.stringify(message))
       return true
     }
     var success = room.observe(player)
