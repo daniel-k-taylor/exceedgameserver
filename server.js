@@ -113,6 +113,7 @@ setInterval(async () => {
   console.log("Updating server config")
   const server_config = await get_server_config()
   queue_manager.updateServerConfig(server_config)
+  broadcast_players_update()
 
   customs_db = await update_customs_db(customs_db)
   await checkAndDownloadUpdatedGameZip(gamePath)
@@ -305,11 +306,10 @@ function restore_session(ws, json_data) {
     : (current_player.version !== "?" ? current_player.version : null)
   const abandon_match = Boolean(context.abandon_match)
 
-  // Refuse to replay a live match into an incompatible client version without
-  // tearing down the held seat or replacing an existing connection.
+  // Refuse to restore a live or waiting player seat into an incompatible client
+  // version without tearing down the held seat or replacing an existing socket.
   if (!abandon_match
       && old_player.room
-      && old_player.room.gameStarted
       && !old_player.room.is_game_over
       && old_player.room.is_player(old_player)
       && client_version
@@ -599,6 +599,17 @@ function observe_room(ws, json_data) {
     if (player.room) {
       room_manager.leaveRoom(player, false)
     }
+    // Re-resolve the room after leaving the previous one: if the player was
+    // the last occupant of that same room, leaving it may have deleted it.
+    room = room_manager.findRoom(room_id)
+    if (!room) {
+      const message = {
+        type: 'room_join_failed',
+        reason: 'room_not_found'
+      }
+      ws.send(JSON.stringify(message))
+      return true
+    }
     var success = room.observe(player)
     if (!success) {
       const message = {
@@ -768,7 +779,7 @@ function handle_disconnect(ws) {
 }
 
 function already_has_player_with_name(player_to_ignore, name) {
-  for (const player of sessions_by_token.values()) {
+  for (const player of get_connected_players()) {
     if (player === player_to_ignore) {
       continue
     }
