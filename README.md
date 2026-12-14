@@ -1,8 +1,13 @@
 # Exceed fan game server
 A simple node JS game web server app for the exceed fan game client.
+Requires Node.js 24 LTS. Use the same supported runtime in Azure App Service
+(Linux stack `NODE|24-lts`); the CI Node version does not configure the hosted runtime.
 Run locally with: node server.js
 
 Run the tests with: npm test
+
+The upload tools in `config/` require Python 3.10 or newer. Install their
+dependencies with `python -m pip install -r config/requirements.txt`.
 
 ## Sessions and reconnecting
 
