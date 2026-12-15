@@ -99,6 +99,84 @@ function join_room_payload(player_name) {
   }
 }
 
+for (const room_type of ['public', 'custom']) {
+  test(`a spectator joins a ${room_type} match and receives history and live actions`, async (t) => {
+    const server = await start_server()
+    const clients = []
+    t.after(async () => {
+      for (const client of clients) {
+        client.ws.terminate()
+      }
+      const exited = once(server, 'exit')
+      server.kill()
+      await exited
+    })
+
+    async function connect_client() {
+      const client = await TestClient.connect()
+      clients.push(client)
+      await client.wait_for('server_hello')
+      return client
+    }
+
+    function join_payload(player_name) {
+      if (room_type === 'custom') {
+        return join_room_payload(player_name)
+      }
+      return {
+        type: 'join_matchmaking',
+        queue_id: 'allseasons',
+        deck_id: 'ryu',
+        version: 'dev_test',
+        player_name,
+        custom_deck_definition: null,
+      }
+    }
+
+    const alice = await connect_client()
+    alice.send(join_payload('Alice'))
+    await alice.wait_for('room_waiting_for_opponent')
+    const bob = await connect_client()
+    bob.send(join_payload('Bob'))
+    const start = await alice.wait_for('game_start')
+    await bob.wait_for('game_start')
+
+    alice.send({ type: 'game_message', action_type: 'test_spectate_history' })
+    await bob.wait_for('game_message')
+
+    const spectator = await connect_client()
+    spectator.messages = spectator.messages.filter(message => message.type !== 'players_update')
+    spectator.send({ type: 'request_players_update' })
+    const lobby = await spectator.wait_for('players_update')
+    const room = lobby.rooms.find(candidate => candidate.player_names[0] === 'Alice')
+    assert.ok(room, 'the started match is listed in the lobby')
+    assert.equal(room.game_started, true)
+    const room_id = room.room_name.replace(/^custom_/, '')
+
+    spectator.send({
+      type: 'observe_room',
+      room_id,
+      version: 'dev_test',
+      player_name: 'Watcher',
+    })
+    const observed = await spectator.wait_for('observe_start')
+    assert.equal(observed.messages[0].type, 'game_start')
+    assert.equal(observed.messages[0].player1_id, start.player1_id)
+    assert.equal(observed.messages[0].player2_id, start.player2_id)
+    assert.equal(observed.messages[1].action_type, 'test_spectate_history')
+
+    bob.send({ type: 'game_message', action_type: 'test_spectate_live' })
+    const live = await spectator.wait_for('game_message')
+    assert.equal(live.action_type, 'test_spectate_live')
+    spectator.messages = spectator.messages.filter(message => message.type !== 'players_update')
+    spectator.send({ type: 'request_players_update' })
+    const updated_lobby = await spectator.wait_for('players_update')
+    const observed_room = updated_lobby.rooms.find(candidate => candidate.room_name === room.room_name)
+    assert.equal(observed_room.player_count, 2, 'spectating does not take a player seat')
+    assert.equal(observed_room.observer_count, 1)
+  })
+}
+
 test('a dropped player reclaims their seat with the session token', async (t) => {
   const server = await start_server()
   const clients = []
