@@ -601,7 +601,7 @@ function observe_room(ws, json_data) {
     }
     // Re-resolve the room after leaving the previous one: if the player was
     // the last occupant of that same room, leaving it may have deleted it.
-    room = room_manager.findRoom(room_id)
+    room = room_manager.findRoomByJoinId(room_name)
     if (!room) {
       const message = {
         type: 'room_join_failed',
